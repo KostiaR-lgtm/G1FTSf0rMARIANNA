@@ -1,0 +1,1411 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Merry Christmas 2026</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  /* Контейнер можно сделать любого размера — сцена впишется в него */
+  #xmas { position: relative; width: 100%; height: 100vh; height: 100dvh; background: #000; }
+  #xmas canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<div id="xmas"><canvas></canvas></div>
+
+<script>
+'use strict';
+(() => {
+
+/* =====================================================================
+   1. НАСТРОЙКИ (всё время — в секундах)
+   ===================================================================== */
+const TIME = {
+  star:     [0.0, 2.5],
+  tree:     [0.1, 6.0],
+  ground:   [3.2, 6.4],
+  garland:  [6.0, 9.6],
+  baubles:  [8.6, 11.0],
+  gifts:    [11.0, 13.2],
+  animals:  [12.9, 14.6],   // котёнок и кролик
+  pullBack: [12.4, 14.4],   // камера отъезжает, освобождая место под надпись
+  title:    [14.0, 16.5],
+  loopAt:   21.5,           // начало растворения перед повтором
+  fadeOut:  1.6,
+};
+const LOOP = false;         // сцена собирается один раз и живёт дальше бесконечно (true — повторять сначала)
+
+const DW = 720, DH = 1180;  // «дизайнерские» координаты сцены
+const FIT = { w: 545, h: 1248, cy: 699 };  // эта область вписывается в контейнер (меньше полей — крупнее ёлка)
+const DROP = 66;                            // на сколько вся сцена опущена к надписи
+const CAM = { dist: 34, pitch: 15 * Math.PI / 180, k: 75, targetY: 4.7, cx: 360, cy: 556 + DROP };
+
+/* =====================================================================
+   2. УТИЛИТЫ
+   ===================================================================== */
+let seed = 2026;
+const rnd = () => {           // детерминированный генератор: ёлка всегда одна и та же
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const range = (a, b) => a + (b - a) * rnd();
+const pick = arr => arr[(rnd() * arr.length) | 0];
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const mix = (a, b, t) => a + (b - a) * t;
+const mix3 = (a, b, t) => [mix(a[0], b[0], t), mix(a[1], b[1], t), mix(a[2], b[2], t)];
+const mul3 = (c, k) => [c[0] * k, c[1] * k, c[2] * k];
+const ease = t => { t = clamp(t); return t * t * t * (t * (t * 6 - 15) + 10); };
+const TAU = Math.PI * 2;
+
+/* Проекция (та же математика, что и в шейдере) */
+const COS_P = Math.cos(CAM.pitch), SIN_P = Math.sin(CAM.pitch);
+function project(x, y, z, yaw = 0) {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const x1 = c * x + s * z, z1 = -s * x + c * z, y1 = y - CAM.targetY;
+  const y2 = y1 * COS_P - z1 * SIN_P, z2 = y1 * SIN_P + z1 * COS_P;
+  const p = CAM.dist / (CAM.dist - z2);
+  return [CAM.cx + x1 * CAM.k * p, CAM.cy - y2 * CAM.k * p, z2, p];
+}
+
+/* Пространственный хэш: не даёт символам налезать друг на друга на экране */
+class Occupancy {
+  constructor() { this.cells = new Map(); }
+  _key(i, j) { return i * 4096 + j; }
+  find(x, y, size, tight = 1) {
+    const i = Math.floor(x / 14), j = Math.floor(y / 14);
+    for (let a = i - 1; a <= i + 1; a++) for (let b = j - 1; b <= j + 1; b++) {
+      const list = this.cells.get(this._key(a, b));
+      if (!list) continue;
+      for (const q of list) {
+        const w = (size + q.size) * 0.25 * tight, h = (size + q.size) * 0.34 * tight;
+        const dx = (x - q.x) / w, dy = (y - q.y) / h;
+        if (dx * dx + dy * dy < 1) return q;
+      }
+    }
+    return null;
+  }
+  add(x, y, size, at = 0) {
+    const k = this._key(Math.floor(x / 14), Math.floor(y / 14));
+    if (!this.cells.has(k)) this.cells.set(k, []);
+    this.cells.get(k).push({ x, y, size, at });
+  }
+}
+
+/* =====================================================================
+   3. АТЛАС СИМВОЛОВ
+   ===================================================================== */
+const CHARS = 'abcdefghijklmnopqrstuvwxyz0123456789#$%&*+=?!@<>{}[]()/\\|~^;:.,-_';
+const DOT = 255;  // ячейка с мягким круглым бликом
+const glyphOf = ch => Math.max(0, CHARS.indexOf(ch));
+const anyGlyph = () => (rnd() * CHARS.length) | 0;
+
+function makeAtlas() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 1024;
+  const g = c.getContext('2d');
+  g.font = 'bold 50px "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillStyle = '#fff';
+  g.strokeStyle = '#fff';
+  g.lineWidth = 3;
+  for (let i = 0; i < CHARS.length; i++) {
+    const gx = (i % 16) * 64 + 32, gy = ((i / 16) | 0) * 64 + 33;
+    g.fillText(CHARS[i], gx, gy);
+    g.strokeText(CHARS[i], gx, gy);                        // чуть «жирнее», чтобы читалось мелко
+  }
+  const x = 15 * 64 + 32, y = 15 * 64 + 32;
+  const grad = g.createRadialGradient(x, y, 0, x, y, 30);
+  grad.addColorStop(0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.3, 'rgba(255,255,255,.55)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(x - 32, y - 32, 64, 64);
+  return c;
+}
+
+/* =====================================================================
+   4. ГЕНЕРАЦИЯ СЦЕНЫ
+   kind: 0 — хвоя, 1 — огни, 2 — снег, 3 — слова, 4 — прочее
+   ===================================================================== */
+const NEVER = 1e4;
+function particle(o) {
+  return Object.assign({
+    pos: [0, 0, 0], from: [0, 0, 0], color: [1, 1, 1], size: 9, alpha: 1,
+    glyph: anyGlyph(), delay: 0, dur: 1, hideAt: NEVER, off: [0, 0], phase: rnd() * TAU, kind: 4
+  }, o);
+}
+
+/* --- Форма кроны ----------------------------------------------------- */
+const TIERS = 10, BASE_R = 3.4;
+const HEART = { x: 471, y: 1228, s: 1.22 };
+const tiers = Array.from({ length: TIERS }, (_, i) => {
+  const f = i / (TIERS - 1);
+  return { i, f, y: 9.15 - 7.55 * f, R: 0.62 + (BASE_R - 0.62) * Math.pow(f, 0.95),
+           h: 1.02 + 0.55 * f, lobes: 8 + i, ph: rnd() * TAU };
+});
+const envelope = y => clamp((10.2 - y) / 8.6) * (BASE_R - 0.15) + 0.2;   // контур кроны по высоте
+/* Гирлянда: две спирали по 5 витков. Рисуется только передняя половина — сзади её скрывает крона.
+   Радиус R(t) = a + b·t; top — высота начала; flow — скорость течения (доля длины в секунду) */
+const G = { b: 2.428, turns: 5, drop: 7.3, flow: 0.0125 };
+const gRadius = top => (10.2 - top) * 0.3326 + 0.216;                                  // чуть внутри края кроны
+const gTime = (u, a) => (-a + Math.sqrt(a * a + 2 * G.b * u * (a + G.b / 2))) / G.b;   // равномерно по длине
+
+/* --- Подарки --------------------------------------------------------- */
+const GIFTS = [
+  { x:  2.75, z: 1.55, w: 0.92, h: 1.15, d: 0.85, rot: -0.45, box: [0.10, 0.22, 0.72], rib: [1.0, 0.76, 0.18] },
+  { x: -2.55, z: 2.25, w: 1.02, h: 1.08, d: 0.95, rot:  0.50, box: [0.86, 0.84, 0.80], rib: [0.80, 0.05, 0.08] },
+  { x:  1.35, z: 3.05, w: 1.10, h: 0.86, d: 1.00, rot: -0.30, box: [0.03, 0.42, 0.18], rib: [0.86, 0.07, 0.08] },
+  { x: -0.80, z: 3.35, w: 1.35, h: 1.12, d: 1.15, rot:  0.38, box: [0.74, 0.03, 0.06], rib: [1.0, 0.74, 0.16] },
+].sort((a, b) => project(a.x, 0, a.z)[2] - project(b.x, 0, b.z)[2]);  // дальние — первыми
+
+GIFTS.forEach((g, n) => {
+  g.start = TIME.gifts[0] + n * 0.35;
+  g.clear = Math.hypot(g.w, g.d) / 2 * 1.12;               // радиус круга без снега под дном
+  const c = Math.cos(g.rot), s = Math.sin(g.rot);
+  g.world = (lx, ly, lz) => [g.x + c * lx + s * lz, ly, g.z - s * lx + c * lz];
+  g.normal = (nx, ny, nz) => [c * nx + s * nz, ny, -s * nx + c * nz];
+  g.corners = [];
+  for (const lx of [-1, 1]) for (const ly of [0, 1]) for (const lz of [-1, 1])
+    g.corners.push(g.world(lx * g.w / 2 * 1.04, ly * g.h * 1.02, lz * g.d / 2 * 1.04));
+});
+
+function hull(pts) {
+  pts = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const half = list => {
+    const r = [];
+    for (const p of list) {
+      while (r.length > 1 && cross(r[r.length - 2], r[r.length - 1], p) <= 0) r.pop();
+      r.push(p);
+    }
+    r.pop();
+    return r;
+  };
+  return half(pts).concat(half(pts.slice().reverse()));
+}
+const inPoly = (x, y, poly) => {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i], [xj, yj] = poly[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+};
+
+/* ---- Малыши рядом с подарками: котёнок снежного барса и кролик с апельсином ----
+   Цельная 3D-форма (гладкое слияние объёмов) «фотографируется» лучами: каждый символ —
+   точка поверхности со своим светом, тенью, окрасом и направлением шерсти.
+   Локальные единицы ≈ пиксели кадра; x — вправо, y — вверх от пола, z — к зрителю */
+const UNIT = 1 / 84;
+
+function viewRay(sx, sy) {                               // луч камеры через точку кадра
+  const toWorld = (x1, y2, z2) => [x1, y2 * COS_P + z2 * SIN_P + CAM.targetY, -y2 * SIN_P + z2 * COS_P];
+  const o = toWorld(0, 0, CAM.dist), p = toWorld((sx - CAM.cx) / CAM.k, (CAM.cy - sy) / CAM.k, 0);
+  const d = [p[0] - o[0], p[1] - o[1], p[2] - o[2]], l = Math.hypot(...d);
+  return { o, d: d.map(v => v / l) };
+}
+function floorAt(sx, sy) {                               // точка пола, видимая в (sx, sy)
+  const { o, d } = viewRay(sx, sy), t = -o[1] / d[1];
+  return { x: o[0] + d[0] * t, z: o[2] + d[2] * t };
+}
+
+/* --- Простые объёмы (функции расстояния) --- */
+function ell(tag, c, r) {
+  return { tag, c, d: (x, y, z) => {
+    const a = x - c[0], b = y - c[1], e = z - c[2];
+    const k0 = Math.hypot(a / r[0], b / r[1], e / r[2]), k1 = Math.hypot(a / r[0] ** 2, b / r[1] ** 2, e / r[2] ** 2);
+    return k1 ? k0 * (k0 - 1) / k1 : -Math.min(...r);
+  } };
+}
+function cone(tag, a, b, ra, rb, flat = 1) {             // капсула с разными радиусами; flat — сплющивание по z
+  const ab = [b[0] - a[0], b[1] - a[1], (b[2] - a[2]) * flat], l2 = ab[0] ** 2 + ab[1] ** 2 + ab[2] ** 2;
+  return { tag, c: a, d: (x, y, z) => {
+    const px = x - a[0], py = y - a[1], pz = (z - a[2]) * flat;
+    const h = clamp((px * ab[0] + py * ab[1] + pz * ab[2]) / l2);
+    return (Math.hypot(px - ab[0] * h, py - ab[1] * h, pz - ab[2] * h) - (ra + (rb - ra) * h)) / Math.sqrt(flat);
+  } };
+}
+const smin = (a, b, k) => { const h = clamp(0.5 + 0.5 * (b - a) / k); return mix(b, a, h) - k * h * (1 - h); };
+
+const vnoise = (x, y, z) => {                            // мягкий шум для окраса
+  const h = (i, j, k) => { const s = Math.sin(i * 127.1 + j * 311.7 + k * 74.7) * 43758.5453; return s - Math.floor(s); };
+  const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z), u = x - i, v = y - j, w = z - k;
+  const l = (a, b, t) => mix(a, b, t * t * (3 - 2 * t));
+  return l(l(l(h(i, j, k), h(i + 1, j, k), u), l(h(i, j + 1, k), h(i + 1, j + 1, k), u), v),
+           l(l(h(i, j, k + 1), h(i + 1, j, k + 1), u), l(h(i, j + 1, k + 1), h(i + 1, j + 1, k + 1), u), v), w);
+};
+const smooth = (a, b, v) => { const t = clamp((v - a) / (b - a)); return t * t * (3 - 2 * t); };
+const dist2 = (p, q) => Math.hypot(p[0] - q[0], p[1] - q[1]);
+
+function leopardModel() {
+  const soft = [                                          // сливаются в одно тело
+    ell('body', [0, 35, -10], [25, 35, 23]), ell('chest', [0, 47, 5], [18, 23, 14]),
+    ell('hip', [-19, 19, -5], [14, 19, 21]), ell('hip', [19, 19, -5], [14, 19, 21]),
+    ell('foot', [-22, 7, 15], [9, 6.5, 14]), ell('foot', [22, 7, 15], [9, 6.5, 14]),
+    ell('head', [0, 85, 5], [29, 26, 24]),
+    ell('cheek', [-15, 75, 13], [15, 11.5, 13]), ell('cheek', [15, 75, 13], [15, 11.5, 13]),
+    ell('muzzle', [-5.6, 72.5, 27], [8.6, 7, 8]), ell('muzzle', [5.6, 72.5, 27], [8.6, 7, 8]),
+    ell('muzzle', [0, 66, 24], [8, 5.5, 7]),
+    cone('bridge', [0, 90, 25], [0, 78, 31], 6, 4.6),
+    cone('ear', [-18, 101, 3], [-27, 119, 0], 11, 2.2, 1.7), cone('ear', [18, 101, 3], [27, 119, 0], 11, 2.2, 1.7),
+    cone('arm', [-18, 36, 4], [-9, 48, 22], 8.5, 7.5), cone('arm', [18, 36, 4], [9, 48, 22], 8.5, 7.5),
+  ];
+  const hard = [                                          // детали с чёткой границей
+    ell('paw', [-9.2, 49, 31], [9.8, 11, 8.5]), ell('paw', [9.2, 49, 31], [9.8, 11, 8.5]),
+    ell('eye', [-12.6, 85, 22], [8, 7.8, 8]), ell('eye', [12.6, 85, 22], [8, 7.8, 8]),
+    ell('nose', [0, 76.4, 34.6], [5.4, 3.5, 3]),
+  ];
+  const P = [[-20, 14, -20], [-64, 8, -8], [-54, 11, 30], [-16, 9, 35]];             // толстый хвост
+  const at = t => [0, 1, 2].map(k => (1 - t) ** 3 * P[0][k] + 3 * (1 - t) ** 2 * t * P[1][k] + 3 * (1 - t) * t * t * P[2][k] + t ** 3 * P[3][k]);
+  for (let i = 0; i < 8; i++) {
+    const s = cone('tail', at(i / 8), at((i + 1) / 8), 10 - i * 0.25, 10 - (i + 1) * 0.25);
+    s.t = (i + 0.5) / 8;
+    soft.push(s);
+  }
+
+  const white = [0.96, 0.96, 0.97], silver = [0.70, 0.72, 0.75], ink = [0.12, 0.12, 0.14];
+  const rosettes = [[-22, 46, 6], [22, 46, 6], [-24, 29, 6.5], [24, 29, 6.5], [-13, 24, 5], [13, 24, 5], [-29, 15, 5.5], [29, 15, 5.5],
+    [-15, 61, 4.5], [15, 61, 4.5], [-19, 37, 5], [19, 37, 5], [-8, 14, 4.5], [8, 14, 4.5]];
+  const freckles = [[0, 108], [-6, 106], [6, 106], [-3, 101], [3, 101], [-11, 103], [11, 103], [-17, 99], [17, 99], [0, 95.5], [-7, 97], [7, 97],
+    [-24, 90], [24, 90], [-27, 80], [27, 80], [-24, 72], [24, 72], [-19, 68], [19, 68], [-22, 85], [22, 85]];
+  const seg = (p, a, b) => {                              // расстояние до отрезка в проекции спереди
+    const h = clamp(((p[0] - a[0]) * (b[0] - a[0]) + (p[1] - a[1]) * (b[1] - a[1])) / ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2));
+    return Math.hypot(p[0] - mix(a[0], b[0], h), p[1] - mix(a[1], b[1], h));
+  };
+  const paint = (tag, p, part) => {
+    const [x, y, z] = p, ax = Math.abs(x);
+    const n = vnoise(x * 0.22, y * 0.22, z * 0.22), fine = vnoise(x * 0.8, y * 0.5, z * 0.8);
+    if (tag === 'snow') return { col: mix3([0.34, 0.42, 0.66], [0.66, 0.74, 0.95], n) };
+    if (tag === 'eye') {                                  // тёмный влажный глаз с тёплой радужкой снизу
+      const sx = x < 0 ? -12.6 : 12.6, r = dist2(p, [sx, 85]);
+      if (r > 6.7) return { col: [0.17, 0.16, 0.18], flat: true, dense: true };
+      const iris = smooth(3.6, 5.6, r) * smooth(3, -5, y - 85);
+      return { col: mix3([0.045, 0.035, 0.04], [0.36, 0.27, 0.17], iris), flat: true, dense: true };
+    }
+    if (tag === 'nose') return { col: y > 77 ? [0.36, 0.28, 0.31] : [0.15, 0.10, 0.12], dense: true };
+    if (tag === 'paw') {
+      const sx = x < 0 ? -9.2 : 9.2;
+      const pad = z > 32 && (dist2([x, (y - 46) * 1.2], [sx, 0]) < 4.6 || [[-5.6, 52.8], [0, 55.6], [5.6, 52.8]].some(([dx, py]) => dist2(p, [sx + dx, py]) < 2.7));
+      const gap = ax < 1.2 || dist2([x, y], [sx, 49]) > 9.2;                        // тёмный контур лап
+      return { col: pad ? [0.11, 0.09, 0.11] : mul3(mix3(silver, white, 0.55 + n * 0.8), gap ? 0.55 : 1), dense: true };
+    }
+    if (tag === 'tail') {
+      const ring = Math.sin(part.t * 24 + n * 2) > 0.35 || part.t > 0.9;
+      return { col: ring && fine > 0.42 ? [0.24, 0.24, 0.27] : mix3(silver, white, n) };
+    }
+    let col = mix3(silver, white, smooth(-14, 16, z) * 0.8 + n * 0.35);
+    if (tag === 'muzzle' || (tag === 'chest' && y < 66)) col = white;
+    if (tag === 'ear') {
+      const s = x < 0 ? -1 : 1, mid = 22 * s;
+      if (z > 3 && Math.abs(x - mid - (y - 109) * s * 0.3) < 5 && y < 115) return { col: mix3([0.55, 0.40, 0.45], [0.86, 0.80, 0.82], smooth(2, 5, Math.abs(x - mid))) };
+      if (y > 112) col = ink;
+    }
+    if (tag !== 'muzzle') {
+      if (tag === 'bridge') col = mix3([0.50, 0.50, 0.53], silver, smooth(80, 92, y));   // серая переносица
+      for (const [rx, ry, r] of rosettes) {               // кольца-розетки с серой серединой
+        const d = dist2(p, [rx, ry]);
+        if (d < r && d > r * 0.48 && vnoise(x * 0.45, y * 0.45, 3) > 0.3) col = ink;
+        else if (d <= r * 0.48) col = [0.56, 0.57, 0.61];
+      }
+      if (z > -4 && freckles.some(f => dist2(p, f) < 1.9 + fine)) col = ink;
+    }
+    const tear = seg([ax, y], [6, 82], [8.5, 72]) < 1.3 && z > 20;           // «слёзные» полоски и подводка
+    const rim = z > 18 && Math.abs(dist2([ax, y], [12.6, 85]) - 8.8) < 1.6;
+    if (tear || rim) col = [0.20, 0.19, 0.21];
+    if (tag === 'muzzle' && z > 31 && [[4.5, 73], [7.5, 74.5], [9.5, 72], [6.5, 70.5]].some(f => dist2([ax, y], f) < 0.9)) col = [0.4, 0.38, 0.4];
+    if (z > 28 && (seg([ax, y], [0, 74], [0, 69.5]) < 1.25 || seg([ax, y], [0, 69.5], [6.5, 66.5]) < 1.2)) col = [0.22, 0.14, 0.16];
+    return { col: mul3(col, 0.9 + fine * 0.2) };
+  };
+  return {
+    soft, hard, paint, blend: 4.5, dust: true, eyes: [[-12.6, 85, 22, 8], [12.6, 85, 22, 8]], flow: [0, 76, 34],
+    whiskers: [-1, 1].flatMap(s => [[76, 1], [73, -5], [70, -11], [75, -2]].map(([y, drop], i) =>
+      [[s * 8, y - 1, 34], [s * (24 + i), y + drop * 0.35, 36], [s * (38 + i * 2), y + drop, 28]])),
+  };
+}
+
+function rabbitModel() {
+  const soft = [
+    ell('body', [0, 35, -12], [34, 31, 32]), ell('chest', [0, 31, 9], [23, 24, 18]),
+    ell('hip', [-23, 23, -10], [18, 20, 24]), ell('hip', [23, 23, -10], [18, 20, 24]),
+    ell('head', [0, 68, 12], [24, 23, 22]),
+    ell('cheek', [-12, 60, 22], [13, 11.5, 12]), ell('cheek', [12, 60, 22], [13, 11.5, 12]),
+    ell('muzzle', [-4.8, 58.5, 33], [6.8, 6, 6]), ell('muzzle', [4.8, 58.5, 33], [6.8, 6, 6]),
+    ell('muzzle', [0, 52.5, 29], [6.5, 4.5, 6]),
+    cone('bridge', [0, 74, 30], [0, 63.5, 37], 6, 4),
+    cone('ear', [-15, 82, 3], [-25, 100, -5], 7.5, 5, 1.8), cone('ear', [15, 82, 3], [25, 100, -5], 7.5, 5, 1.8),
+  ];
+  const hard = [
+    cone('paw', [-8.5, 15, 22], [-8.5, 12, 29], 5.5, 5.6), cone('paw', [8.5, 15, 22], [8.5, 12, 29], 5.5, 5.6),
+    ell('eye', [-16.6, 70.5, 27.2], [4.2, 4.5, 4.2]), ell('eye', [16.6, 70.5, 27.2], [4.2, 4.5, 4.2]),
+    ell('nose', [0, 61.5, 40], [3.2, 2.2, 2]),
+    ell('orange', [0, 99.5, 13], [18, 12.5, 18]),
+    cone('stem', [0, 111, 14], [1, 113.5, 15], 2.6, 2),
+    ell('cushion', [0, 4, 4], [52, 8.5, 38]),
+  ];
+  const tan = [0.82, 0.56, 0.30], dark = [0.55, 0.34, 0.17], cream = [0.99, 0.90, 0.73];
+  const paint = (tag, p) => {
+    const [x, y, z] = p, ax = Math.abs(x);
+    const n = vnoise(x * 0.18, y * 0.18, z * 0.18), fine = vnoise(x * 0.9, y * 0.55, z * 0.9);
+    if (tag === 'cushion') {
+      const i = vnoise(x * 0.13 + 4, 2, z * 0.13);
+      return { col: i > 0.68 ? [[0.95, 0.35, 0.42], [0.25, 0.68, 0.9], [0.95, 0.76, 0.25]][Math.abs(Math.floor(x / 17 + z / 13)) % 3] : [0.86, 0.84, 0.81] };
+    }
+    if (tag === 'orange') return { col: mix3([0.90, 0.36, 0.01], [1.0, 0.63, 0.05], n + (fine - 0.5) * 0.6), dense: true, gloss: 1 };
+    if (tag === 'stem') return { col: [0.42, 0.34, 0.12], dense: true };
+    if (tag === 'eye') return { col: [0.09, 0.05, 0.03], flat: true, dense: true };
+    if (tag === 'nose') return { col: [0.74, 0.42, 0.42], dense: true };
+    let col = mix3(dark, tan, smooth(-26, 12, z) + (n - 0.5) * 0.7);
+    if (y > 82 && tag === 'head') col = mix3(col, dark, 0.3);
+    if (z > 20) col = mix3(col, cream, 0.55 * smooth(7.2, 5, dist2([ax, y], [16.6, 70.5])));   // тонкое светлое веко
+    if (tag === 'muzzle') col = cream;
+    if (tag === 'chest' || tag === 'paw') col = mix3(tan, cream, smooth(50, 28, y) * 0.9 + 0.1);
+    if (tag === 'ear') {
+      const s = x < 0 ? -1 : 1;
+      col = z > 2 && Math.abs(x - 19 * s - (y - 91) * 0.55 * s) < 2.8 && y < 99 ? [0.80, 0.52, 0.45] : mix3(tan, dark, smooth(90, 101, y));
+    }
+    if (z > 31 && ((ax < 1.1 && y < 60.5 && y > 55) || (ax < 6.5 && Math.abs(y - 55 + ax * 0.45) < 1.05) || Math.abs(y - 60.5 - ax * 0.75) < 0.9 && ax < 5)) col = [0.36, 0.18, 0.13];
+    return { col: mul3(col, 0.82 + fine * 0.36) };                     // агути: волоски разной яркости
+  };
+  return {
+    soft, hard, paint, blend: 5, eyes: [[-16.6, 70.5, 27.2, 4.4], [16.6, 70.5, 27.2, 4.4]], flow: [0, 62, 40],
+    whiskers: [-1, 1].flatMap(s => [[59, 3], [56.5, -3], [54, -8]].map(([y, drop]) =>
+      [[s * 7, y, 37], [s * 20, y + drop * 0.4, 39], [s * 31, y + drop, 32]])),
+  };
+}
+
+const ANIMALS = [
+  { sx: 231, sy: 1056 + DROP, yaw: 0.2, scale: 0.98, glow: [0.6, 0.75, 1.0], model: leopardModel },
+  { sx: 527, sy: 1046 + DROP, yaw: -0.24, scale: 1.04, glow: [1.0, 0.68, 0.3], model: rabbitModel },
+];
+
+function buildAnimals() {
+  const LIGHT = (v => v.map(x => x / Math.hypot(...v)))([-0.55, 0.68, 0.5]);
+  const FUR = [...'abdeghkmnopqsuxz0234568#$&@%'];
+  return ANIMALS.map((an, n) => {
+    const floor = floorAt(an.sx, an.sy), U = UNIT * an.scale;
+    const cs = Math.cos(an.yaw), sn = Math.sin(an.yaw);
+    const world = p => [floor.x + (cs * p[0] + sn * p[2]) * U, p[1] * U, floor.z + (-sn * p[0] + cs * p[2]) * U];
+    const localV = (x, y, z) => [cs * x - sn * z, y, sn * x + cs * z];
+    const model = an.model(), { soft, hard, paint, blend } = model;
+    const sdf = (x, y, z) => {
+      let d = 1e9;
+      for (const s of soft) d = smin(d, s.d(x, y, z), blend);
+      for (const s of hard) d = Math.min(d, s.d(x, y, z));
+      return d;
+    };
+    const which = p => {
+      let best = null, bd = 1e9;
+      for (const list of [soft, hard]) for (const s of list) {
+        const d = s.d(...p) - (list === hard ? 0.35 : 0);
+        if (d < bd) { bd = d; best = s; }
+      }
+      return best;
+    };
+    const normal = p => {
+      const e = 0.6, g = [0, 1, 2].map(k => {
+        const a = p.slice(), b = p.slice();
+        a[k] += e; b[k] -= e;
+        return sdf(...a) - sdf(...b);
+      });
+      const l = Math.hypot(...g) || 1;
+      return g.map(v => v / l);
+    };
+
+    /* кадр, который занимает модель */
+    const box = [];
+    for (const x of [-64, 56]) for (const y of [-4, 124]) for (const z of [-44, 46]) box.push(project(...world([x, y, z])));
+    const x0 = Math.min(...box.map(b => b[0])), x1 = Math.max(...box.map(b => b[0]));
+    const y0 = Math.min(...box.map(b => b[1])), y1 = Math.max(...box.map(b => b[1]));
+
+    const STEP = 1.5, under = [], fur = [], spans = [];
+    const born = (p, extra) => {
+      const dir = rnd() * TAU;
+      return particle(Object.assign({
+        pos: world(p), kind: 4,
+        delay: TIME.animals[0] + n * 0.35 + clamp(1 - p[1] / 120) * 0.5 + rnd() * 0.25, dur: range(0.8, 1.1),
+        from: [Math.cos(dir) * range(0.2, 0.6), Math.abs(Math.sin(dir)) * range(0.05, 0.35), range(0.1, 0.5)]
+      }, extra));
+    };
+    const strand = (p, nv) => {                           // символ по направлению шерсти
+      const f = model.flow;
+      let v = [p[0] - f[0], p[1] - f[1] - 14, p[2] - f[2]];
+      const dot = v[0] * nv[0] + v[1] * nv[1] + v[2] * nv[2];
+      v = v.map((c, i) => c - nv[i] * dot);
+      const l = Math.hypot(...v) || 1;
+      const a = project(...world(p)), b = project(...world(p.map((c, i) => c + v[i] / l * 5)));
+      const ang = ((Math.atan2(a[1] - b[1], b[0] - a[0]) / Math.PI) % 1 + 1) % 1;     // 0…1 = 0…180°
+      return glyphOf(['-', '/', '|', '\\'][Math.round(ang * 4) % 4]);
+    };
+
+    let row = 0;
+    for (let sy = y0; sy <= y1; sy += STEP * 0.95, row++) {
+      let run = null, col = 0;
+      const close = () => {
+        if (!run) return;
+        const corner = (x, y, t) => { const r = viewRay(x, y); return r.o.map((o, i) => o + r.d[i] * t); };
+        const [a, b] = run;
+        const q = [corner(a[0] - 1, sy - 1.3, a[1]), corner(b[0] + 1, sy - 1.3, b[1]), corner(b[0] + 1, sy + 1.3, b[1]), corner(a[0] - 1, sy + 1.3, a[1])];
+        spans.push(q[0], q[1], q[2], q[0], q[2], q[3]);
+        run = null;
+      };
+      for (let sx = x0 + (row % 2) * STEP / 2; sx <= x1; sx += STEP, col++) {
+        const jx = sx + range(-0.35, 0.35), jy = sy + range(-0.35, 0.35);
+        const ray = viewRay(jx, jy);
+        const o = localV((ray.o[0] - floor.x) / U, ray.o[1] / U, (ray.o[2] - floor.z) / U), d = localV(...ray.d);
+        /* быстро подлетаем к коробке модели, затем идём по расстоянию */
+        let t = Math.max(0, -(o[0] * d[0] + (o[1] - 60) * d[1] + o[2] * d[2]) - 100);
+        const far = t + 210;
+        let hit = false, best = 1e9, bestT = 0;
+        for (let i = 0; i < 90 && t < far; i++) {
+          const s = sdf(o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
+          if (s < best) { best = s; bestT = t; }
+          if (s < 0.25) { hit = true; break; }
+          t += Math.max(0.25, s * 0.85);
+        }
+        const p = o.map((v, i) => v + d[i] * (hit ? t : bestT));
+        if (!hit) {
+          close();
+          if (best < 2.4 && p[1] > 7 && rnd() < 0.55) {   // пушистый край
+            const part = which(p);
+            if (!['eye', 'nose', 'orange', 'cushion', 'snow', 'stem'].includes(part.tag)) {
+              const nv = normal(p), look = paint(part.tag, p, part);
+              fur.push(born(p, { color: mul3(look.col, 0.75), alpha: 0.6 * (1 - best / 3), size: 5.6, glyph: strand(p, nv) }));
+            }
+          }
+          continue;
+        }
+        const wt = t * U;
+        if (!run) run = [[sx, wt], [sx, wt]]; else run[1] = [sx, wt];
+        const part = which(p), nv = normal(p), look = paint(part.tag, p, part);
+        const facing = clamp(-(nv[0] * d[0] + nv[1] * d[1] + nv[2] * d[2]));
+        const nw = [cs * nv[0] + sn * nv[2], nv[1], -sn * nv[0] + cs * nv[2]];
+        let lum = 1, alpha = 1;
+        if (!look.flat) {
+          const wrap = clamp((nw[0] * LIGHT[0] + nw[1] * LIGHT[1] + nw[2] * LIGHT[2] + 0.35) / 1.35);
+          const ao = clamp(sdf(p[0] + nv[0] * 7, p[1] + nv[1] * 7, p[2] + nv[2] * 7) / 7);
+          const L = localV(...LIGHT);
+          let shadow = 1;                                  // мягкая собственная тень
+          for (let k = 3; k < 40; k += 5) shadow = Math.min(shadow, clamp(0.35 + sdf(p[0] + L[0] * k, p[1] + L[1] * k, p[2] + L[2] * k) * 3 / k));
+          lum = (0.26 + 0.9 * wrap * mix(0.55, 1, shadow)) * mix(0.45, 1, ao) * mix(0.72, 1, clamp(p[1] / 30));
+          lum += Math.pow(1 - facing, 2.5) * 0.3 * clamp(nw[1] + 0.6);                 // контровой свет по краю
+          if (look.gloss) lum += Math.pow(clamp(nw[0] * -0.35 + nw[1] * 0.55 + nw[2] * 0.76), 24) * 0.55;
+          alpha = mix(0.62, 1, clamp(facing * 1.8));
+        }
+        const color = mul3(look.col, lum);
+        if ((row + col) % 2 === 0 || look.dense) {
+          under.push(born(p, { color: mul3(color, 0.8), alpha: alpha * 0.85, size: look.dense ? 4.7 : 5.8, glyph: DOT }));
+        }
+        fur.push(born(p, {
+          color: color.map(c => c * range(0.9, 1.14)), alpha, size: look.dense ? 4.1 : 5.0,
+          glyph: look.dense || rnd() < 0.3 ? glyphOf(pick(FUR)) : strand(p, nv)
+        }));
+      }
+      close();
+    }
+
+    for (const [a, b, c] of model.whiskers) for (let j = 0; j <= 20; j++) {
+      const t = j / 20, p = [0, 1, 2].map(k => (1 - t) ** 2 * a[k] + 2 * (1 - t) * t * b[k] + t * t * c[k]);
+      fur.push(born(p, { color: [0.95, 0.96, 1], alpha: 0.8 - t * 0.55, size: 2.7, glyph: DOT }));
+    }
+    for (const [x, y, z, r] of model.eyes) {               // живые блики в глазах
+      const glint = (dx, dy, size, alpha) => {
+        const l = Math.hypot(dx, dy, 0.8);
+        fur.push(born([x + dx / l * r, y + dy / l * r, z + 0.8 / l * r + 1], { color: [1, 1, 1], alpha, size: size * r / 8, glyph: DOT }));
+      };
+      glint(-0.3, 0.36, 4.6, 0.95); glint(-0.3, 0.36, 2.8, 1); glint(0.3, -0.28, 2.2, 0.55);
+    }
+
+    if (model.dust) for (let i = 0; i < 260; i++) {
+      const a = rnd() * TAU, r = Math.sqrt(rnd());
+      const p = [Math.cos(a) * r * 58, range(0, 2.5), Math.sin(a) * r * 30 + 2];
+      under.push(born(p, { color: mix3([0.34, 0.42, 0.66], [0.66, 0.74, 0.95], rnd()), alpha: (1 - r) * 0.7 + 0.12, size: range(3, 5.5), glyph: glyphOf(pick(['*', '+', '.'])) }));
+    }
+    an.mask = spans;
+    an.center = world([0, 55, 0]);
+    return under.concat(fur);
+  });
+}
+
+function buildScene() {
+  const covers = new Occupancy();       // то, что перекрывает хвою (гирлянды, игрушки, слова)
+  const giftHulls = GIFTS.map(g => ({ poly: hull(g.corners.map(p => project(...p))), at: g.start + 1.5 }));
+  const underGift = (x, y) => {
+    let at = NEVER;
+    for (const h of giftHulls) if (inPoly(x, y, h.poly)) at = Math.min(at, h.at);
+    return at;
+  };
+  const layers = {};
+
+  /* ---- Подарки: ровная сетка символов на видимых гранях ---- */
+  layers.gifts = GIFTS.map(g => {
+    const out = [];
+    const step = 0.0455;
+    const light = [-0.45, 0.75, 0.55];
+    const face = (n, at, uLen, vLen, isTop) => {
+      const wn = g.normal(...n);
+      const c = g.world(...at(0.5, 0.5));
+      const view = [-c[0], 14 - c[1], 33 - c[2]];
+      if (wn[0] * view[0] + wn[1] * view[1] + wn[2] * view[2] <= 0) return;   // задняя грань
+      const lum = 0.30 + 0.85 * clamp(wn[0] * light[0] + wn[1] * light[1] + wn[2] * light[2]);
+      const nu = Math.round(uLen / step), nv = Math.round(vLen / step);
+      for (let i = 0; i <= nu; i++) for (let j = 0; j <= nv; j++) {
+        const u = i / nu, v = j / nv;
+        const ribbon = Math.abs(u - 0.5) * uLen < 0.09 || (isTop && Math.abs(v - 0.5) * vLen < 0.09);
+        const edge = i === 0 || j === 0 || i === nu || j === nv;
+        const shade = lum * (isTop ? 1 : mix(0.55, 1.1, v)) * (edge ? 1.25 : range(0.85, 1.08));
+        const p = g.world(...at(u, v));
+        const side = p[0] < 0 ? -1 : 1;
+        out.push(particle({
+          pos: p, color: mul3(ribbon ? g.rib : g.box, shade), size: 7.5, alpha: isTop ? 1 : mix(0.82, 1, v),
+          from: [side * range(0.4, 1.6), -range(0.1, 0.8), range(0.2, 1.0)],
+          delay: g.start + p[1] / g.h * 0.55 + rnd() * 0.3, dur: range(0.8, 1.15)
+        }));
+      }
+    };
+    const { w, h, d } = g;
+    face([0, 0, 1],  (u, v) => [(u - .5) * w, v * h,  d / 2], w, h);
+    face([1, 0, 0],  (u, v) => [ w / 2, v * h, (.5 - u) * d], d, h);
+    face([-1, 0, 0], (u, v) => [-w / 2, v * h, (u - .5) * d], d, h);
+    face([0, 1, 0],  (u, v) => [(u - .5) * w, h, (.5 - v) * d], w, d, true);
+    for (let i = 0; i < 260; i++) {                       // бант: две петли
+      const side = i % 2 ? 1 : -1, a = rnd() * TAU, r = range(0.8, 1);
+      const p = g.world(side * (0.16 + 0.15 * Math.cos(a) * r), h + 0.14 + 0.12 * Math.sin(a) * r + 0.03 * Math.cos(a) * side, range(-.07, .07));
+      out.push(particle({
+        pos: p, color: mul3(g.rib, range(0.75, 1.3)), size: 7.6,
+        from: [side * range(0.3, 1), range(-.3, .3), 0.5], delay: g.start + 0.85 + rnd() * 0.3, dur: 0.9
+      }));
+    }
+    return out;
+  });
+
+  /* ---- Гирлянды: две спирали (красная и жёлтая), частицы текут по ним в шейдере ----
+     aPos = (доля длины, угол по сечению, толщина) */
+  seed = 777;
+  layers.garlandGlow = [];
+  layers.garland = [];
+  const GSPAN = TIME.garland[1] - TIME.garland[0] - 1.1;
+  [[[0.80, 0.07, 0.09], 9.90], [[0.82, 0.62, 0.07], 9.17]].forEach(([col, top]) => {
+    const ra = gRadius(top), ROWS = 3, N = 1150;
+    for (let i = 0; i < N; i++) for (let k = 0; k < ROWS; k++) {      // ровная решётка без наложений
+      layers.garland.push(particle({
+        pos: [(i + k / 3) / N, -0.75 + k * 0.75, 1], color: mul3(col, range(0.9, 1.08)),
+        size: 6.8, alpha: 0.9, kind: 5, dur: range(0.85, 1.1), from: [range(0.2, 0.5), ra, top]
+      }));
+    }
+    for (let i = 0; i < 1000; i++) {                                   // едва заметная нить
+      layers.garlandGlow.push(particle({
+        pos: [i / 1000, 0, 0], color: mul3(col, 0.7), size: 7.5, alpha: 0.4, glyph: DOT,
+        kind: 5, dur: 1, from: [0.35, ra, top]
+      }));
+    }
+    for (let i = 0; i < 1400; i++) {                                   // где убрать хвою под лентой
+      const t = gTime(i / 1400, ra), a = Math.PI + t * G.turns * TAU;
+      const R = ra + G.b * t, y = top - G.drop * t + 0.05 * Math.sin(a * 5);
+      if (Math.cos(a) < 0.35) continue;                                // по бокам лента уходит в ветки
+      const [x, sy] = project(Math.sin(a) * R, y, Math.cos(a) * R);
+      covers.add(x, sy, 6, TIME.garland[0] + t * GSPAN + 0.6);
+    }
+  });
+  seed = 2025271369;                 // состояние генератора для остальной сцены
+
+  /* ---- Ёлочные шары ---- */
+  layers.baubles = [];
+  const BAUBLE_A = [0.8036, 0.9095, -0.7557, 0.1569, 1.0695, 0.6356, -0.2283, 0.2439, 0.3309, -0.227, 0.0703, -1.0157,
+                    0.4518, -0.4823, 0.7527, -0.6755, 0.3011, 0.7663, -0.7067, -1.0761, 0.4558, 0.9806, 0.44, 0.922];
+  const palette = [[0.12, 0.38, 1.0], [0.9, 0.06, 0.1], [1.0, 0.72, 0.2], [0.12, 0.38, 1.0]];
+  for (let n = 0; n < 24; n++) {
+    const t = tiers[1 + (n % (TIERS - 1))];
+    range(-1.15, 1.15);
+    const a = BAUBLE_A[n];                    // шары висят там же, где и раньше
+    const center = [Math.sin(a) * t.R * 0.93, t.y + 0.12, Math.cos(a) * t.R * 0.93];
+    const col = palette[n % palette.length];
+    const delay = TIME.baubles[0] + n / 24 * 1.4;
+    const r = 0.14;
+    for (let j = -4; j <= 4; j++) for (let i = -4; i <= 4; i++) {
+      const u = (i + (j & 1) * 0.5) / 3.7, v = j / 3.6;
+      if (u * u + v * v > 1) continue;
+      const nz = Math.sqrt(1 - u * u - v * v);
+      const lum = 0.3 + 0.8 * clamp(-0.45 * u + 0.55 * v + 0.7 * nz);
+      const spec = (i === -1 || i === -2) && j === 1;
+      const p = [center[0] + u * r, center[1] + v * r, center[2] + nz * r];
+      const [x, y] = project(...p);
+      covers.add(x, y, 10, delay + 0.6);
+      layers.baubles.push(particle({
+        pos: p, color: spec ? [1, 1, 1] : mul3(col, lum), size: 7.4, kind: 1, off: [0.93, t.i], delay: delay + rnd() * 0.2, dur: 1,
+        glyph: spec ? glyphOf('*') : anyGlyph(), from: [Math.sin(a) * 0.5, -0.3, Math.cos(a) * 0.5]
+      }));
+    }
+  }
+
+  /* ---- Хвоя: ярусы. Сначала передние точки, задние лишь заполняют просветы ---- */
+  seed = -582994520;                 // форма кроны не зависит от густоты игрушек
+  const leaves = [];
+  for (const t of tiers) {
+    const n = Math.round(2500 + 10200 * Math.pow(t.f, 0.9));
+    for (let i = 0; i < n; i++) {
+      const a = rnd() * TAU;
+      const s = Math.pow(rnd(), 0.62);                      // 0 — у ствола, 1 — кончик ветки
+      const lobe = Math.pow(Math.abs(Math.cos(a * t.lobes / 2 + t.ph)), 0.55);
+      const r = t.R * (0.1 + 0.9 * s) * (0.8 + 0.22 * lobe);
+      const y = t.y + t.h * Math.pow(1 - s, 1.3) + range(-.05, .06) - 0.13 * s * lobe + (s > 0.9 ? 0.07 : 0);
+      const p = [Math.sin(a) * r, y, Math.cos(a) * r];
+      leaves.push({ p, a, s, lobe, t, z: project(...p)[2] + range(-.25, .25) });
+    }
+  }
+  leaves.sort((a, b) => b.z - a.z);
+  const leafOcc = new Occupancy(), snowOcc = new Occupancy();   // snowOcc — прежняя густота, для снега
+  const foliage = [];
+  const span = TIME.tree[1] - TIME.tree[0] - 1.5;
+  for (const l of leaves) {
+    const [x, y, z] = project(...l.p);
+    const front = clamp(Math.cos(l.a) * 0.5 + 0.5);
+    const size = mix(8.5, 11.0, l.s * (0.4 + 0.6 * front));
+    if (!snowOcc.find(x, y, size, 0.66)) snowOcc.add(x, y, size);
+    if (leafOcc.find(x, y, size, 0.52)) continue;
+    leafOcc.add(x, y, size);
+    const side = 0.5 - 0.5 * Math.sin(l.a);                  // свет слева
+    const upper = 1 - l.t.f;
+    let lum = (0.66 + 0.82 * Math.pow(l.s, 1.7)) * mix(0.52, 1.12, front) * mix(0.82, 1.12, side)
+            * mix(0.82, 1.18, upper) * (0.8 + 0.3 * l.lobe) * range(0.82, 1.18);
+    let col = mix3([0.07, 0.46, 0.22], [0.26, 0.82, 0.40], rnd() * l.s);
+    if (l.s > 0.8 && rnd() < mix(0.34, 0.6, l.t.f) && front > 0.3) col = mix3(col, [0.82, 0.98, 0.88], range(0.45, 0.9));
+    const alpha = clamp((0.76 + 0.4 * Math.pow(l.s, 1.1)) * mix(0.72, 1, front) * mix(0.82, 1.1, upper));
+    const cover = covers.find(x, y, size);
+    const delay = TIME.tree[0] + Math.pow(l.t.f, 0.92) * span + range(0, 0.22) + (1 - l.s) * 0.18;
+    const out = range(0.5, 1.9);
+    foliage.push(particle({
+      pos: l.p, color: mul3(col, lum), alpha, size, kind: 0, delay, dur: range(1.0, 1.5), off: [l.s, l.t.i],
+      hideAt: Math.min(cover ? cover.at : NEVER, underGift(x, y)),
+      from: [Math.sin(l.a) * out + Math.sign(Math.sin(l.a)) * 0.3, -range(0.3, 1.2), Math.cos(l.a) * out * 0.6]
+    }));
+  }
+
+  /* ---- Ствол ---- */
+  const trunk = [];
+  for (let j = 0; j <= 45; j++) {
+    const y = j * 0.05;
+    const r = 0.42 - 0.07 * (y / 2.2);
+    for (let i = -11; i <= 11; i++) {
+      const a = i / 11 * 1.45 + (j & 1) * 0.07;
+      const p = [Math.sin(a) * r, y, Math.cos(a) * r];
+      const [x, sy] = project(...p);
+      const lum = (0.2 + 0.85 * clamp(Math.cos(a + 0.55))) * mix(0.55, 1, clamp(1 - y / 2)) * range(0.75, 1.2);
+      const cover = leafOcc.find(x, sy, 7, 0.8);
+      trunk.push(particle({
+        pos: p, color: mul3([0.58, 0.33, 0.15], lum), alpha: cover ? 0.25 : 0.95, size: 8, kind: 4,
+        glyph: pick([glyphOf('|'), glyphOf('i'), glyphOf('l'), glyphOf('!'), glyphOf('1')]),
+        hideAt: underGift(x, sy), delay: TIME.tree[1] - 1.6 + rnd() * 0.5 + y * 0.15, dur: 1.2,
+        from: [Math.sin(a) * range(0.5, 1.3), -range(0.2, 0.6), Math.cos(a) * 0.6]
+      }));
+    }
+  }
+
+  /* ---- Снежный круг под ёлкой ---- */
+  seed = -1119712800;                 // снег под ёлкой — как прежде
+  const ground = [];
+  const gOcc = new Occupancy();
+  for (let i = 0; i < 20000; i++) {
+    const a = rnd() * TAU, q = Math.sqrt(rnd());
+    const r = q * 4.15;
+    const p = [Math.sin(a) * r * 0.9, range(-.03, .08) + 0.12 * (1 - q), Math.cos(a) * r];
+    const [x, y] = project(...p);
+    const size = range(6.6, 8.8);
+    if (GIFTS.some(g => Math.hypot(p[0] - g.x, p[2] - g.z) < g.clear)) continue;
+    if (gOcc.find(x, y, size, 0.77) || snowOcc.find(x, y, size, 0.72)) continue;
+    gOcc.add(x, y, size);
+    const front = clamp(Math.cos(a) * 0.5 + 0.5);
+    const shadow = mix(0.42, 1, clamp((q - 0.2) / 0.5));    // тень под кроной
+    const edge = 1 - clamp((q - 0.74) / 0.26);
+    const col = mix3([0.55, 0.66, 0.98], [1.0, 1.0, 1.0], rnd() * (0.5 + front));
+    ground.push(particle({
+      pos: p, color: mul3(col, shadow * mix(0.55, 1, front)), alpha: (0.2 + 0.85 * edge) * shadow, size: size * 1.08,
+      glyph: pick([glyphOf('*'), glyphOf('+'), glyphOf('.'), glyphOf(':'), anyGlyph()]),
+      hideAt: underGift(x, y), delay: TIME.ground[0] + q * 1.9 + rnd() * 0.4, dur: 1.3,
+      from: [Math.sin(a) * range(0.3, 1.2), -range(0.05, 0.3), Math.cos(a) * 0.5]
+    }));
+  }
+  /* ---- Внутренний объём кроны: мягкая тёмная подложка + тёмная хвоя в просветах ---- */
+  const savedSeed = seed;
+  seed = 999;
+  const under = [], core = [];
+  const underOcc = new Occupancy(), coreOcc = new Occupancy();
+  const fill = (a, r, y, tier, isCone) => {
+    const p = [Math.sin(a) * r, y, Math.cos(a) * r];
+    const [x, sy] = project(...p);
+    const front = clamp(Math.cos(a));
+    const side = 0.5 - 0.5 * Math.sin(a);
+    const lum = mix(0.55, 1.0, front) * mix(0.8, 1.12, side) * mix(1.12, 0.78, tier.f) * (isCone ? 0.56 : 1.0);   // тень между ярусами
+    const delay = TIME.tree[0] + Math.pow(tier.f, 0.92) * span + 0.25 + rnd() * 0.25;
+    const base = {
+      pos: p, kind: 0, delay, dur: range(1.0, 1.4), hideAt: underGift(x, sy), off: [isCone ? 0.3 : 0.45, tier.i],
+      from: [Math.sin(a) * range(0.4, 1.2), -range(0.2, 0.8), Math.cos(a) * 0.5]
+    };
+    if (!underOcc.find(x, sy, 16, 0.85)) {
+      underOcc.add(x, sy, 16);
+      under.push(particle(Object.assign({}, base, {
+        color: mul3([0.025, 0.21, 0.10], lum), alpha: 0.82, size: 18, glyph: DOT
+      })));
+    }
+    const size = range(8.4, 9.6);
+    if (!leafOcc.find(x, sy, size, 0.51) && !coreOcc.find(x, sy, size, 0.54) && !covers.find(x, sy, size)) {
+      coreOcc.add(x, sy, size);
+      core.push(particle(Object.assign({}, base, {
+        color: mul3(mix3([0.05, 0.36, 0.18], [0.12, 0.54, 0.27], rnd()), lum), alpha: 0.95, size
+      })));
+    }
+  };
+  for (const t of tiers) {
+    for (let i = 0; i < 3400; i++) {                          // под «юбкой» каждого яруса
+      const a = range(-1.65, 1.65), sv = range(0.05, t.f === 1 ? 0.7 : 0.84);
+      fill(a, t.R * (0.1 + 0.9 * sv) * 0.93, t.y + t.h * Math.pow(1 - sv, 1.3), t, false);
+    }
+    for (let i = 0; i < 2100; i++) {                          // заполнение промежутков между ярусами
+      const y = t.y + range(0.12, t.i ? 0.9 : 0.6);
+      fill(range(-1.65, 1.65), envelope(y) * range(0.78, 0.93), y, t, true);
+    }
+  }
+  seed = savedSeed;
+  layers.tree = ground.reverse().concat(trunk, under, core, foliage.reverse());
+
+  /* ---- Звезда: объёмная пятиконечная, грани разной яркости ---- */
+  const STAR_Y = 10.72, RO = 0.82, RI = 0.35;
+  const verts = Array.from({ length: 10 }, (_, i) => {
+    const a = i / 10 * TAU, r = i % 2 ? RI : RO;
+    return [Math.sin(a) * r, Math.cos(a) * r];
+  });
+  layers.star = [];
+  const step = 0.0418;
+  for (let row = -22; row <= 22; row++) for (let colI = -22; colI <= 22; colI++) {
+    const x = (colI + (row & 1) * 0.5) * step, y = row * step * 0.95;
+    if (!inPoly(x, y, verts)) continue;
+    const a = (Math.atan2(x, y) + TAU) % TAU;
+    const facet = Math.floor(a / (TAU / 10)) % 2 ? 0.66 : 1.05;
+    const core = 1 - clamp(Math.hypot(x, y) / RO);
+    const p = [x, STAR_Y + y, 0.16 * core];
+    const col = mul3(mix3([1.0, 0.74, 0.18], [1.0, 0.96, 0.72], core + rnd() * 0.3), facet * range(0.85, 1.2));
+    const fa = range(-1.9, 1.9), fr = range(0.7, 2.4);      // прилетают сверху и с боков
+    layers.star.push(particle({
+      pos: p, color: col, size: 8, kind: 1, delay: TIME.star[0] + rnd() * 1.1, dur: range(1.0, 1.4),
+      from: [Math.sin(fa) * fr, Math.cos(fa) * fr * 0.7 + 0.2, range(-.5, .8)]
+    }));
+  }
+  for (let i = 0; i < 10; i++) {                              // чёткий контур
+    const A = verts[i], B = verts[(i + 1) % 10];
+    for (let k = 0; k < 17; k++) {
+      const x = mix(A[0], B[0], k / 17), y = mix(A[1], B[1], k / 17);
+      layers.star.push(particle({
+        pos: [x * 1.04, STAR_Y + y * 1.04, 0.05], color: [1, 0.88, 0.42], size: 8.4, kind: 1,
+        delay: 0.5 + rnd() * 0.8, dur: range(0.9, 1.2), from: [x * 2, Math.abs(y) * 1.5 + 0.3, 0.3]
+      }));
+    }
+  }
+
+  seed = -999305652;                 // слова и снег — как прежде
+  /* ---- Дрейфующие слова на фоне ---- */
+  const WORDS = ['gold','star','light','wish','merry','snow','glow','pine','noel','joy','warm'];
+  const free = (x, y) => {                                    // вне силуэта ёлки и надписи
+    const half = y < 90 + DROP ? 96 : 96 + clamp((y - 90 - DROP) / 740) * 258;
+    if (y > 55 + DROP && y < 1030 + DROP && Math.abs(x - 360) < half) return false;
+    return !(y > 1000 && y < 1260 && Math.abs(x - 360) < 300);
+  };
+  layers.words = [];
+  const placed = [];
+  for (let n = 0; placed.length < 120 && n < 6000; n++) {
+    const x = range(-330, 1050), y = range(0, DH);
+    if (!free(x, y) || placed.some(q => Math.abs(q[0] - x) < 58 && Math.abs(q[1] - y) < 26)) continue;
+    placed.push([x, y]);
+    const w = pick(WORDS), depth = rnd(), delay = 0.6 + Math.pow(rnd(), 0.9) * 13;
+    const col = mix3([0.55, 0.62, 0.55], [1.0, 0.85, 0.45], rnd());
+    [...w].forEach((ch, i) => layers.words.push(particle({
+      pos: [x, y, depth], off: [(i - (w.length - 1) / 2) * mix(5, 7.2, depth), 0], glyph: glyphOf(ch),
+      color: col, alpha: mix(0.12, 0.6, depth * depth), size: mix(8.5, 12.5, depth), kind: 3,
+      delay, dur: 2.2, phase: n * 1.7
+    })));
+  }
+  /* Золотые слова, вспыхивающие на фронте роста кроны */
+  for (const t of tiers) for (let n = 0; n < 4; n++) {
+    const side = n % 2 ? 1 : -1;
+    const [x, y] = project(side * (t.R + range(0.15, 0.6)), t.y + range(-.15, .35), range(-.5, .8));
+    const w = pick(['gold','light','star','gold']);
+    const delay = TIME.tree[0] + t.f * span + range(0, 0.4);
+    [...w].forEach((ch, i) => layers.words.push(particle({
+      pos: [x, y, 0.6], off: [(i - (w.length - 1) / 2) * 5.6, 0], glyph: glyphOf(ch), color: [1, 0.87, 0.35],
+      alpha: 0.85, size: 9.6, kind: 3, delay, dur: 0.6, hideAt: delay + 1.2, phase: n + t.i * 3
+    })));
+  }
+
+  /* ---- Снег ---- */
+  layers.snow = [];
+  for (let i = 0; i < 620; i++) {
+    const depth = rnd();
+    layers.snow.push(particle({
+      pos: [range(-500, 1220), rnd() * DH, depth], color: [0.85, 0.9, 1.0], kind: 2,
+      size: mix(4, 11, depth * depth), alpha: mix(0.18, 0.75, depth),
+      glyph: pick([DOT, DOT, glyphOf('*'), glyphOf('.'), glyphOf('+')])
+    }));
+  }
+
+  const keepSeed = seed;                                     // дополнительные белые хлопья
+  seed = 4242;
+  for (let i = 0; i < 420; i++) {
+    const depth = rnd();
+    layers.snow.push(particle({
+      pos: [range(-500, 1220), rnd() * DH, depth], color: [1, 1, 1], kind: 2,
+      size: mix(4.5, 11, depth * depth), alpha: mix(0.28, 0.85, depth),
+      glyph: pick([DOT, DOT, DOT, glyphOf('*'), glyphOf('+')])
+    }));
+  }
+  seed = 5151;                                               // ещё хлопья поближе к ёлке
+  for (let i = 0; i < 460; i++) {
+    const depth = rnd();
+    layers.snow.push(particle({
+      pos: [i < 340 ? range(40, 680) : range(-500, 1220), rnd() * DH, depth], color: [0.95, 0.97, 1], kind: 2,
+      size: mix(4.5, 10, depth * depth), alpha: mix(0.3, 0.85, depth),
+      glyph: pick([DOT, DOT, DOT, glyphOf('*'), glyphOf('+')])
+    }));
+  }
+  seed = keepSeed;
+
+  /* ---- Надпись: штриховые буквы, набранные символами ---- */
+  layers.title = [];
+  const O = (cx, cy, rx, ry, a0, a1) => Array.from({ length: 13 }, (_, i) => {
+    const a = mix(a0, a1, i / 12) * Math.PI / 180;
+    return [cx + rx * Math.cos(a), cy - ry * Math.sin(a)];
+  });
+  const FONT = {                                             // координаты в ячейке 1×1
+    M: [[[0,1],[0,0],[.5,.6],[1,0],[1,1]]],
+    E: [[[1,0],[0,0],[0,1],[1,1]], [[0,.5],[.8,.5]]],
+    R: [[[0,1],[0,0],[.6,0],...O(.6,.27,.4,.27,90,-90),[0,.54]], [[.5,.54],[1,1]]],
+    Y: [[[0,0],[.5,.5],[1,0]], [[.5,.5],[.5,1]]],
+    C: [O(.55,.5,.55,.5,45,315)],
+    H: [[[0,0],[0,1]], [[1,0],[1,1]], [[0,.5],[1,.5]]],
+    I: [[[.5,0],[.5,1]]],
+    S: [[...O(.5,.25,.48,.25,30,270), ...O(.5,.75,.5,.25,90,-150)]],
+    T: [[[0,0],[1,0]], [[.5,0],[.5,1]]],
+    A: [[[0,1],[.5,0],[1,1]], [[.2,.64],[.8,.64]]],
+    '2': [[...O(.5,.27,.48,.27,160,-25), [0,1], [1,1]]],
+    '0': [O(.5,.5,.48,.5,0,360)],
+    '6': [O(.5,.7,.48,.3,0,360), [[.02,.7],[.1,.3],[.45,.02],[.85,.06]]],
+    a: [O(.46,.68,.46,.32,0,360), [[.94,.36],[.94,1]]],
+    r: [[[.08,.36],[.08,1]], O(.62,.66,.54,.3,180,55)],
+    i: [[[.5,.38],[.5,1]], [[.5,.08],[.5,.17]]],
+    n: [[[0,.36],[0,1]], [...O(.5,.66,.5,.3,180,0), [1,1]]],
+  };
+  const NARROW = { a: 0.8, r: 0.6, i: 0.22, n: 0.76 };       // ширина строчных относительно M
+  const write = (text, cy, w, h, gap, space, spacing, size, color, t0, t1, thick = 0, center = 360) => {
+    const cw = ch => w * (NARROW[ch] || 1);
+    const width = [...text].reduce((s, ch) => s + (ch === ' ' ? space : cw(ch) + gap), -gap);
+    let x = center - width / 2;
+    const occ = new Occupancy();
+    for (const ch of text) {
+      if (ch === ' ') { x += space; continue; }
+      for (const line of FONT[ch]) for (let s = 0; s < line.length - 1; s++) {
+        const [ax, ay] = line[s], [bx, by] = line[s + 1];
+        const lw = cw(ch), len = Math.hypot((bx - ax) * lw, (by - ay) * h);
+        const n = Math.max(1, Math.ceil(len / 1.5));
+        const nx = -(by - ay) * h / (len || 1), ny = (bx - ax) * lw / (len || 1);   // нормаль штриха
+        for (const side of thick ? [-thick, thick, 0] : [0]) for (let i = 0; i <= n; i++) {
+          const px = x + mix(ax, bx, i / n) * lw + nx * side, py = cy - h / 2 + mix(ay, by, i / n) * h + ny * side;
+          if (occ.find(px, py, spacing, 1.35)) continue;
+          occ.add(px, py, spacing);
+          const k = (px - (center - width / 2)) / width;
+          const a = rnd() * TAU;
+          layers.title.push(particle({
+            pos: [px, py, 0], color: mul3(color, range(0.85, 1.15)), size, kind: 4,
+            glyph: glyphOf(pick([...'abdeghkmnopqsuxz0234568#$&@%'])),      // только «плотные» символы
+            delay: t0 + k * (t1 - t0 - 1.3) + rnd() * 0.2, dur: range(0.9, 1.1),
+            from: [Math.cos(a) * range(15, 60), Math.abs(Math.sin(a)) * range(10, 50), 0]   // px
+          }));
+        }
+      }
+      x += cw(ch) + gap;
+    }
+  };
+  write('MERRY CHRISTMAS', 1172, 23, 38, 11, 34, 2.6, 7.6, [1.0, 0.9, 0.62], TIME.title[0], TIME.title[1] - 0.3, 1.7);
+  write('Marianna', 1227, 24, 36, 10, 0, 2.48, 7.0, [1.0, 0.91, 0.7], TIME.title[0] + 0.8, TIME.title[1], 1.5, 332);
+
+  /* Сердечко: тоже из символов, красное, с бликом слева сверху */
+  const heartShape = Array.from({ length: 62 }, (_, i) => {
+    const t = i / 62 * TAU;
+    return [16 * Math.sin(t) ** 3 * HEART.s,
+            -(13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)) * HEART.s];
+  });
+  const addHeart = (x, y, edge) => {
+    const gloss = clamp(1 - Math.hypot(x + 8, y + 7) / 9);
+    const lum = mix(1.08, 0.7, clamp((x + y) / 34 + 0.35)) * (edge ? 1.1 : range(0.85, 1.1));
+    const a = rnd() * TAU;
+    layers.title.push(particle({
+      pos: [HEART.x + x, HEART.y + y, 0], color: mix3(mul3([0.96, 0.05, 0.12], lum), [1.0, 0.82, 0.86], gloss),
+      size: 6.8, kind: 4, glyph: glyphOf(pick([...'abdeghkmnopqsuxz0234568#$&@%'])),
+      delay: TIME.title[1] - 1.1 + rnd() * 0.35, dur: range(0.8, 1.05),
+      from: [Math.cos(a) * range(12, 40), Math.sin(a) * range(12, 30), 0]
+    }));
+  };
+  for (let row = -10; row <= 10; row++) for (let c = -10; c <= 10; c++) {
+    const x = (c + (row & 1) * 0.5) * 2.3, y = row * 2.25;
+    if (inPoly(x, y, heartShape)) addHeart(x, y, false);
+  }
+  heartShape.forEach(([x, y]) => addHeart(x, y, true));
+  layers.title.forEach(p => { p.screen = true; });
+
+  const beforeAnimals = seed;
+  seed = 1225;
+  layers.animals = buildAnimals();
+  seed = beforeAnimals;
+
+  /* ---- Золотые искры-слова: рождаются там, где символ встал на место ---- */
+  const mainState = seed;
+  seed = 8686;
+  layers.sparks = [];
+  const taken = [];
+  const spark = (x, y, t0, inScene, alpha = 0.95, rise = 1) => {
+    const w = pick(['gold', 'gold', 'gold', 'light', 'star', 'glow', 'wish', 'joy']);
+    const size = range(9.2, 11.2), life = range(0.7, 1.0);
+    const drift = [(x < 360 ? -1 : 1) * range(6, 30) * rise, -range(12, 34) * rise, 0];
+    const col = mix3([1.0, 0.74, 0.2], [1.0, 0.94, 0.62], rnd());
+    /* слова, живущие одновременно, не налезают друг на друга: ищем свободное место рядом */
+    const half = w.length * size * 0.29 + 2;
+    const clash = (px, py) => taken.some(q => t0 < q.t1 && q.t0 < t0 + life &&
+      Math.abs(px + drift[0] * 0.6 - q.x) < half + q.half && Math.abs(py + drift[1] * 0.6 - q.y) < 11.5);
+    for (let k = 1; k < 40 && clash(x, y); k++) {
+      const a = k * 2.4, r = 8 + k * 1.7;
+      if (!clash(x + Math.cos(a) * r * 1.5, y + Math.sin(a) * r * 0.8)) { x += Math.cos(a) * r * 1.5; y += Math.sin(a) * r * 0.8; }
+    }
+    taken.push({ x: x + drift[0] * 0.6, y: y + drift[1] * 0.6, half, t0, t1: t0 + life });
+    [...w].forEach((ch, i) => layers.sparks.push(particle({
+      pos: [x, y, inScene ? 1 : 0], off: [(i - (w.length - 1) / 2) * size * 0.58, 0], from: drift,
+      glyph: glyphOf(ch), color: col, alpha, size, kind: 6, delay: t0, dur: life
+    })));
+  };
+  const fromParticles = (list, count, inScene, alpha, rise, spread = 0) => {   // равномерно по времени прилёта
+    const sorted = list.filter(p => p.hideAt === NEVER).sort((a, b) => (a.delay + a.dur) - (b.delay + b.dur));
+    for (let i = 0; i < count; i++) {
+      const p = sorted[Math.floor((i + rnd()) / count * sorted.length)];
+      const [x, y] = inScene ? project(...p.pos) : p.pos;
+      spark(x, y, p.delay + p.dur * 0.75 + rnd() * spread, inScene, alpha, rise);
+    }
+  };
+  fromParticles(foliage, 420, true);
+  for (let i = 0; i < 34; i++) {                                   // вокруг звезды, не закрывая её
+    const a = (i * 13 % 34) / 34 * TAU + 0.3;
+    const [x, y] = project(Math.sin(a) * 1.15, 10.72 + Math.cos(a) * 0.95, 0);
+    spark(x, y, 0.9 + i * 0.056, true, 0.9, 0.8);
+  }
+  fromParticles(ground, 76, true, 0.8, 0.7);
+  fromParticles(layers.baubles, 28, true);
+  layers.gifts.forEach(g => fromParticles(g, 32, true));
+  fromParticles(layers.title, 76, false, 0.75, 0.6);
+  for (let i = 0; i < 128; i++) {                                  // вдоль гирлянды по мере её роста
+    const t = (i + 0.5) / 128, top = i % 4 < 2 ? 9.9 : 9.17, ra = gRadius(top);
+    const a = Math.PI + t * G.turns * TAU, R = ra + G.b * t;
+    if (Math.cos(a) < 0.2) continue;
+    const [x, y] = project(Math.sin(a) * R, top - G.drop * t, Math.cos(a) * R);
+    spark(x, y, TIME.garland[0] + t * GSPAN + 0.7, true);
+  }
+  for (const list of layers.animals) for (let i = 0; i < 24; i++) {  // искры, когда малыши «садятся»
+    const p = list[Math.floor((i + rnd()) / 24 * list.length)];
+    const [x, y] = project(...p.pos);
+    const [cx] = project(...list.reduce((a, q) => a.map((v, k) => v + q.pos[k] / list.length), [0, 0, 0]));
+    const side = i % 2 ? 1 : -1;                                     // по бокам, чтобы не закрывать мордочки
+    spark(cx + side * range(34, 66), y - 14, p.delay + p.dur * 0.75, true, 0.85, 0.7);
+  }
+  seed = mainState;
+
+  return layers;
+}
+
+/* =====================================================================
+   5. WEBGL
+   ===================================================================== */
+const host = document.getElementById('xmas');
+const canvas = host.querySelector('canvas');
+const gl = canvas.getContext('webgl', { antialias: false, alpha: false, powerPreference: 'high-performance' });
+if (!gl) { host.style.cssText += ';color:#fff;font:16px sans-serif;text-align:center'; host.textContent = 'Merry Christmas 2026'; return; }
+
+const VS = `
+precision highp float;
+attribute vec3 aPos, aFrom, aColor, aTime;
+attribute vec2 aSize, aOff, aMisc;
+attribute float aGlyph;
+uniform float uTime, uClock, uFade, uYaw, uScale, uZoom, uShift, uTitle, uIntro, uBoot, uSpace;
+uniform vec2 uView;
+varying vec4 vColor;
+varying vec2 vCell;
+
+float ease(float t){ t = clamp(t,0.0,1.0); return t*t*t*(t*(t*6.0-15.0)+10.0); }
+
+// «дыхание» кроны: радиус чуть растёт и спадает, волна идёт снизу вверх
+float breath(float y){ return 1.0 + 0.017 * sin(uClock * 1.15 - y * 0.22) * smoothstep(8.0, 13.0, uTime); }
+
+void main(){
+  float kind = aMisc.y, ph = aMisc.x;
+  float p = clamp((uTime - aTime.x) / aTime.y, 0.0, 1.0);
+  float e = ease(p);
+  float alpha = aSize.y * smoothstep(0.0, 0.7, p) * (1.0 - smoothstep(aTime.z - 0.25, aTime.z + 0.45, uTime));
+  float size = aSize.x;
+  float away = 1.0 - uFade;
+  vec3 color = aColor;
+  vec2 s;
+
+  if (uSpace < 0.5) {                         // трёхмерные частицы
+    vec3 q;
+    if (kind > 4.5) {                          // гирлянда: спираль неподвижна, частицы текут по ней
+      float u = fract(aPos.x + uClock * ${G.flow});
+      float ra = aFrom.y, b = ${G.b};
+      float t = (-ra + sqrt(ra * ra + 2.0 * b * u * (ra + b * 0.5))) / b;
+      float a = 3.14159265 + t * ${G.turns.toFixed(1)} * 6.2831853;
+      float tube = (0.042 + 0.01 * t) * aPos.z;
+      float rr = ra + b * t + cos(aPos.y) * tube;
+      p = clamp((uTime - ${TIME.garland[0].toFixed(2)} - t * ${(TIME.garland[1] - TIME.garland[0] - 1.1).toFixed(2)}) / aTime.y, 0.0, 1.0);
+      e = ease(p);
+      rr += aFrom.x * ((1.0 - e) + away * away * 0.6);
+      q = vec3(sin(a) * rr,
+               aFrom.z - ${G.drop} * t + 0.05 * sin(a * 5.0) + sin(aPos.y) * tube - 0.2 * (1.0 - e),
+               cos(a) * rr);
+      q.xz *= breath(q.y);
+      float front = cos(a + uYaw);
+      // видно только спереди и по бокам; на краю лента мягко ныряет в хвою
+      float near = smoothstep(-0.04, 0.24, front);
+      alpha = aSize.y * smoothstep(0.0, 0.7, p) * near;
+      float pulse = pow(0.5 + 0.5 * cos(u * 6.2831853 * 28.0 - uClock * 3.4), 5.0);
+      float lum = 0.9 + 0.1 * sin(aPos.y);
+      color = aColor * lum * (0.92 + 0.36 * pulse) + vec3(0.3, 0.3, 0.19) * pulse * pulse * aPos.z;
+      size *= mix(0.75, 1.0, near) * (1.0 + 0.1 * pulse);
+    } else {
+      q = aPos + aFrom * ((1.0 - e) + away * away * 0.6);
+      float settled = smoothstep(0.9, 1.0, p);
+      if (aOff.x > 0.0) {                      // ветки покачиваются: сильнее всего кончики
+        float th = atan(aPos.x, aPos.z), tier = aOff.y;
+        float w = aOff.x * aOff.x * settled;
+        float turn = 0.018 * w * sin(uClock * 1.15 + tier * 0.9 + th * 2.0);
+        q.xz = mat2(cos(turn), -sin(turn), sin(turn), cos(turn)) * q.xz;
+        q.xz *= 1.0 + 0.016 * w * sin(uClock * 1.35 - tier * 0.6);
+        q.y += 0.085 * w * sin(uClock * 1.6 - tier * 0.7 + th * 3.0);
+        q.xz *= breath(aPos.y);
+      }
+      if (kind < 0.5) q.y += 0.008 * sin(uClock * 1.7 + ph) * settled;
+    }
+    float c = cos(uYaw), sn = sin(uYaw);
+    float x1 = c*q.x + sn*q.z, z1 = -sn*q.x + c*q.z, y1 = q.y - ${CAM.targetY.toFixed(3)};
+    float y2 = y1*${COS_P.toFixed(6)} - z1*${SIN_P.toFixed(6)};
+    float z2 = y1*${SIN_P.toFixed(6)} + z1*${COS_P.toFixed(6)};
+    float persp = ${CAM.dist.toFixed(1)} / (${CAM.dist.toFixed(1)} - z2);
+    s = vec2(${CAM.cx.toFixed(1)}, ${CAM.cy.toFixed(1)}) + vec2(x1, -y2) * ${CAM.k.toFixed(1)} * persp;
+    s = vec2(360.0, 700.0) + (s - vec2(360.0, 700.0)) * uZoom + vec2(0.0, uShift);
+    size *= uZoom;
+  } else if (kind > 1.5 && kind < 2.5) {       // снег
+    float depth = aPos.z;
+    s.x = aPos.x + sin(uClock * (0.35 + depth * 0.3) + ph) * (8.0 + 14.0 * depth);
+    s.y = mod(aPos.y + uClock * (14.0 + 34.0 * depth), ${DH.toFixed(1)} + 140.0) + 35.0;
+    float half_ = max(clamp(52.0 + (s.y - ${(222 + DROP).toFixed(1)}) * 0.37, 16.0, 258.0), 78.0 * (1.0 - step(${(170 + DROP).toFixed(1)}, s.y)));   // по контуру кроны
+    float outside = smoothstep(half_, half_ + 18.0, abs(s.x - 360.0));
+    float band = smoothstep(${DROP.toFixed(1)}, ${(60 + DROP).toFixed(1)}, s.y) * (1.0 - smoothstep(${(1000 + DROP).toFixed(1)}, ${(1045 + DROP).toFixed(1)}, s.y));
+    alpha = aSize.y * mix(1.0, outside, band * uBoot);
+    alpha *= 1.0 - uTitle * (1.0 - smoothstep(320.0, 370.0, abs(s.x - 360.0)))
+                        * smoothstep(1130.0, 1155.0, s.y) * (1.0 - smoothstep(1270.0, 1300.0, s.y));
+    alpha *= uIntro * (0.8 + 0.2 * sin(uClock * 1.6 + ph * 3.0));
+  } else if (kind > 2.5 && kind < 3.5) {       // слова
+    float depth = aPos.z;
+    s = aPos.xy + aOff + vec2(sin(uClock * 0.23 + ph) * (4.0 + 8.0 * depth),
+                              cos(uClock * 0.19 + ph * 1.3) * (3.0 + 5.0 * depth));
+    alpha *= uFade * (0.82 + 0.18 * sin(uClock * 0.7 + ph));
+  } else if (kind > 5.5) {                     // золотые слова-искры
+    float age = (uTime - aTime.x) / aTime.y;
+    float k = clamp(age, 0.0, 1.0);
+    s = aPos.xy + aOff + aFrom.xy * (1.0 - (1.0 - k) * (1.0 - k));
+    if (aPos.z > 0.5) s = vec2(360.0, 700.0) + (s - vec2(360.0, 700.0)) * uZoom + vec2(0.0, uShift);
+    alpha = aSize.y * smoothstep(0.0, 0.16, age) * (1.0 - smoothstep(0.55, 1.0, age));
+  } else {                                     // надпись
+    s = aPos.xy + aFrom.xy * ((1.0 - e) + away * away);
+  }
+
+  if (kind < 2.5 || kind > 3.5) {
+    if (kind < 1.5 || kind > 3.5) alpha *= uFade;
+    float tw = sin(uClock * (1.3 + fract(ph * 7.31) * 2.2) + ph * 5.0);
+    float amp = kind < 0.5 ? 0.11 : (kind < 1.5 ? 0.2 : 0.06);
+    if (kind < 1.5 || kind > 3.5) color *= 1.0 + amp * tw * smoothstep(0.9, 1.0, p);
+    float spark = pow(max(0.0, sin(uClock * 0.9 + ph * 17.0)), 40.0) * smoothstep(16.0, 17.0, uTime) * step(aSize.x, 13.0);
+    if (kind < 1.5) color += spark * 0.45;
+    // вспышка в момент прилёта
+    color += vec3(0.22, 0.17, 0.02) * sin(p * 3.14159) * (kind < 0.5 ? 1.0 : 0.4) * step(aSize.x, 13.0);
+  }
+
+  vec2 px = (s - vec2(360.0, ${FIT.cy.toFixed(1)})) * uScale + uView * 0.5;
+  gl_Position = vec4(px.x / uView.x * 2.0 - 1.0, 1.0 - px.y / uView.y * 2.0, 0.0, 1.0);
+  gl_PointSize = size * uScale * 1.12;
+  vColor = vec4(color, clamp(alpha, 0.0, 1.0));
+  float g = floor(aGlyph + 0.5);
+  vCell = vec2(mod(g, 16.0), floor(g / 16.0));
+}`;
+
+const FS = `
+precision mediump float;
+uniform sampler2D uAtlas;
+varying vec4 vColor;
+varying vec2 vCell;
+void main(){
+  float a = texture2D(uAtlas, (vCell + gl_PointCoord) / 16.0, -0.75).a * vColor.a;
+  if (a < 0.012) discard;
+  gl_FragColor = vec4(vColor.rgb * a, a);
+}`;
+
+const FLAT_VS = `
+attribute vec2 aXY;
+uniform vec2 uView;
+varying vec2 vXY;
+uniform vec4 uRect;   // центр и полуразмер в пикселях (для свечения)
+uniform mediump float uMode;
+void main(){
+  vec2 px = uMode > 0.5 ? uRect.xy + aXY * uRect.zw : aXY;
+  vXY = aXY;
+  gl_Position = vec4(px.x / uView.x * 2.0 - 1.0, 1.0 - px.y / uView.y * 2.0, 0.0, 1.0);
+}`;
+const FLAT_FS = `
+precision mediump float;
+uniform vec4 uColor;
+uniform mediump float uMode;
+varying vec2 vXY;
+void main(){
+  float a = uColor.a;
+  if (uMode > 0.5) { float d = max(0.0, 1.0 - length(vXY)); a *= d * d * d; }
+  gl_FragColor = vec4(uColor.rgb * a, a);
+}`;
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) console.error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const STRIDE = 19;
+const ATTRS = [['aPos', 3], ['aFrom', 3], ['aColor', 3], ['aTime', 3], ['aSize', 2], ['aOff', 2], ['aMisc', 2], ['aGlyph', 1]];
+const layers = buildScene();
+const atlas = makeAtlas();
+
+let prog, flat, buffer, dynBuffer, ranges, U, F, A, flatXY, total = 0;
+
+function initGL() {
+  prog = program(VS, FS);
+  flat = program(FLAT_VS, FLAT_FS);
+
+  const list = [];
+  ranges = {};
+  const push = (name, arr) => { ranges[name] = [list.length, arr.length]; for (const p of arr) list.push(p); };
+  ['snow', 'words', 'tree', 'star', 'baubles', 'garlandGlow', 'garland', 'title', 'sparks'].forEach(n => push(n, layers[n]));
+  layers.gifts.forEach((arr, i) => push('gift' + i, arr));
+  layers.animals.forEach((arr, i) => push('animal' + i, arr));
+  total = list.length;
+
+  const data = new Float32Array(list.length * STRIDE);
+  list.forEach((p, i) => data.set([...p.pos, ...p.from, ...p.color, p.delay, p.dur, p.hideAt,
+    p.size, p.alpha, ...p.off, p.phase, p.kind, p.glyph], i * STRIDE));
+  buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  dynBuffer = gl.createBuffer();
+
+  const tex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlas);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+
+  U = {};
+  ['uTime','uClock','uFade','uYaw','uScale','uZoom','uShift','uTitle','uIntro','uBoot','uSpace','uView','uAtlas']
+    .forEach(n => U[n] = gl.getUniformLocation(prog, n));
+  F = {};
+  ['uView','uRect','uMode','uColor'].forEach(n => F[n] = gl.getUniformLocation(flat, n));
+  A = ATTRS.map(([n, size]) => [gl.getAttribLocation(prog, n), size]);
+  flatXY = gl.getAttribLocation(flat, 'aXY');
+
+  gl.enable(gl.BLEND);
+  gl.disable(gl.DEPTH_TEST);
+}
+
+let W = 1, H = 1, scale = 1;
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  W = canvas.width = Math.max(1, Math.round(host.clientWidth * dpr));
+  H = canvas.height = Math.max(1, Math.round(host.clientHeight * dpr));
+  scale = Math.min(W / FIT.w, H / FIT.h);
+  gl.viewport(0, 0, W, H);
+}
+
+let attribsOn = [];
+function useAttribs(list) {
+  attribsOn.forEach(l => gl.disableVertexAttribArray(l));
+  attribsOn = list;
+  list.forEach(l => gl.enableVertexAttribArray(l));
+}
+function drawPoints(name, screenSpace) {
+  const [start, count] = ranges[name];
+  if (!count) return;
+  gl.useProgram(prog);
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  useAttribs(A.map(a => a[0]).filter(l => l >= 0));
+  let off = 0;
+  for (const [loc, size] of A) {
+    if (loc >= 0) gl.vertexAttribPointer(loc, size, gl.FLOAT, false, STRIDE * 4, off * 4);
+    off += size;
+  }
+  gl.uniform1f(U.uSpace, screenSpace ? 1 : 0);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.POINTS, start, count);
+}
+function drawFlat(vertices, mode, color, rect, additive, triangles) {
+  gl.useProgram(flat);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dynBuffer);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.DYNAMIC_DRAW);
+  useAttribs([flatXY]);
+  gl.vertexAttribPointer(flatXY, 2, gl.FLOAT, false, 0, 0);
+  gl.uniform2f(F.uView, W, H);
+  gl.uniform1f(F.uMode, mode);
+  gl.uniform4fv(F.uColor, color);
+  gl.uniform4fv(F.uRect, rect || [0, 0, 0, 0]);
+  gl.blendFunc(gl.ONE, additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(triangles ? gl.TRIANGLES : gl.TRIANGLE_FAN, 0, vertices.length / 2);
+}
+
+/* =====================================================================
+   6. АНИМАЦИЯ
+   ===================================================================== */
+function render(t, clock, boot) {
+  const fade = LOOP ? 1 - ease((t - TIME.loopAt) / TIME.fadeOut) : 1;
+  const pull = ease((t - TIME.pullBack[0]) / (TIME.pullBack[1] - TIME.pullBack[0]));
+  const back = 1 - fade;                                     // камера возвращается перед повтором
+  const zoom = mix(mix(1.02, 1.0, pull), 1.02, ease(back));
+  const shift = mix(mix(14, 0, pull), 14, ease(back));
+  const yaw = 0.022 * Math.sin(clock * 0.31) + 0.006 * Math.sin(clock * 0.83);
+  const title = ease((t - TIME.title[0] + 0.6) / 1.4) * fade;
+  const toPx = (x, y) => [(x - 360) * scale + W / 2, (y - FIT.cy) * scale + H / 2];
+  const scene = (x, y) => toPx(360 + (x - 360) * zoom, 700 + (y - 700) * zoom + shift);
+
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.useProgram(prog);
+  gl.uniform1f(U.uTime, Math.min(t, 60));      // сборка давно закончена; движение идёт по uClock
+  gl.uniform1f(U.uClock, clock);
+  gl.uniform1f(U.uFade, fade);
+  gl.uniform1f(U.uYaw, yaw);
+  gl.uniform1f(U.uScale, scale);
+  gl.uniform1f(U.uZoom, zoom);
+  gl.uniform1f(U.uShift, shift);
+  gl.uniform1f(U.uTitle, title);
+  gl.uniform1f(U.uIntro, boot ? 0.3 + 0.7 * ease(t / 4) : 1);
+  gl.uniform1f(U.uBoot, boot ? ease(t / 3) : 1);
+  gl.uniform2f(U.uView, W, H);
+  gl.uniform1i(U.uAtlas, 0);
+
+  drawPoints('snow', true);
+  drawPoints('words', true);
+  drawPoints('tree', false);
+
+  /* Мягкое свечение звезды (и лёгкий периодический блик) */
+  const lit = ease((t - 0.5) / 2.2) * fade;
+  if (lit > 0.001) {
+    const [sx, sy] = scene(...project(0, 10.72, 0, yaw).slice(0, 2));
+    const pulse = 1 + 0.07 * Math.sin(clock * 1.9);
+    const quad = [-1, -1, 1, -1, 1, 1, -1, 1];
+    const k = scale * zoom;
+    drawFlat(quad, 1, [1.0, 0.76, 0.28, 0.46 * lit], [sx, sy, 135 * k * pulse, 135 * k * pulse], true);
+    drawFlat(quad, 1, [1.0, 0.95, 0.75, 0.24 * lit], [sx, sy, 55 * k, 55 * k], true);
+    const flare = Math.pow(Math.max(0, Math.sin(clock * 0.75 - 0.6)), 24) * ease((t - 8) / 2) * fade;
+    drawFlat(quad, 1, [1, 0.93, 0.7, 0.8 * flare], [sx, sy, 105 * k, 2.5 * k], true);
+    drawFlat(quad, 1, [1, 0.93, 0.7, 0.8 * flare], [sx, sy, 2.5 * k, 105 * k], true);
+  }
+  drawPoints('star', false);
+  drawPoints('baubles', false);
+  drawPoints('garlandGlow', false);
+  drawPoints('garland', false);
+
+  /* Подарки: чёрный силуэт полностью закрывает всё, что сзади, затем — сами символы */
+  GIFTS.forEach((g, i) => {
+    const a = ease((t - g.start - 0.9) / 0.9) * fade;
+    if (a > 0.001) {
+      const poly = hull(g.corners.map(p => scene(...project(p[0], p[1], p[2], yaw).slice(0, 2))));
+      drawFlat(poly.flat(), 0, [0, 0, 0, a]);
+    }
+    drawPoints('gift' + i, false);
+  });
+
+  /* Малыши: мягкое свечение, затем чёрный силуэт и объёмные символы */
+  ANIMALS.forEach((an, i) => {
+    const a = ease((t - TIME.animals[0] - i * 0.35 - 0.7) / 0.9) * fade;
+    if (a > 0.001) {
+      const see = w => scene(...project(w[0], w[1], w[2], yaw).slice(0, 2));
+      const [gx, gy] = see(an.center);
+      const k = scale * zoom * (1 + 0.05 * Math.sin(clock * 1.7 + i * 2));
+      drawFlat([-1, -1, 1, -1, 1, 1, -1, 1], 1, [...an.glow, 0.26 * a], [gx, gy, 96 * k, 96 * k], true);
+      drawFlat(an.mask.flatMap(see), 0, [0, 0, 0, a], null, false, true);
+    }
+    drawPoints('animal' + i, false);
+  });
+
+  /* Мягкое свечение сердечка и маленький блик */
+  const love = ease((t - TIME.title[1] + 0.6) / 1.2) * fade;
+  if (love > 0.001) {
+    const quad = [-1, -1, 1, -1, 1, 1, -1, 1];
+    const beat = 1 + 0.08 * Math.pow(Math.max(0, Math.sin(clock * 2.4)), 6);
+    const [hx, hy] = toPx(HEART.x, HEART.y);
+    drawFlat(quad, 1, [1.0, 0.1, 0.18, 0.5 * love * beat], [hx, hy, 46 * scale * beat, 44 * scale * beat], true);
+    drawPoints('title', true);
+    const [gx, gy] = toPx(HEART.x - 8, HEART.y - 7);
+    drawFlat(quad, 1, [1.0, 0.85, 0.88, 0.55 * love * beat], [gx, gy, 9 * scale, 9 * scale], true);
+  } else drawPoints('title', true);
+  drawPoints('sparks', true);
+}
+
+const debugT = parseFloat(new URLSearchParams(location.search).get('t'));  // ?t=8 — стоп-кадр
+let t = 0, clock = 0, last = null, boot = true, running = true, raf = 0;
+
+function frame(now) {
+  const dt = last === null ? 0 : Math.min((now - last) / 1000, 0.05);      // без скачков после паузы
+  last = now;
+  clock += dt;
+  t += dt;
+  if (LOOP && t > TIME.loopAt + TIME.fadeOut) { t = 0; boot = false; }
+  render(t, clock, boot);
+  if (running) raf = requestAnimationFrame(frame);
+}
+
+function start() {
+  initGL();
+  resize();
+  new ResizeObserver(() => { resize(); if (!isNaN(debugT)) render(debugT, debugT, true); }).observe(host);
+  if (!isNaN(debugT)) render(debugT, debugT, true);
+  else raf = requestAnimationFrame(frame);
+}
+canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); running = false; cancelAnimationFrame(raf); });
+canvas.addEventListener('webglcontextrestored', () => { initGL(); resize(); running = true; last = null; raf = requestAnimationFrame(frame); });
+
+window.__xmas = { seek: s => render(s, s, true), count: () => total };
+start();
+})();
+</script>
+<!-- Для Telegram Mini App: в обычном браузере ничего не меняет -->
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script>
+(() => {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (!tg) return;
+  tg.ready();
+  tg.expand();                                            // на всю высоту
+  if (tg.isVersionAtLeast('6.1')) tg.setBackgroundColor('#000000');
+  if (tg.isVersionAtLeast('6.9')) tg.setHeaderColor('#000000');
+  if (tg.isVersionAtLeast('7.7')) tg.disableVerticalSwipes();   // свайп не закрывает открытку
+})();
+</script>
+</body>
+</html>
